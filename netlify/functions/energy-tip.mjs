@@ -119,9 +119,40 @@ function asTracker(j, depth = 0) { // finds the readings list, also when it is a
 }
 const latest = (t) => t.readings.filter((x) => !isMarker(x)).reduce((a, x) => (x.d > a ? x.d : a), "");
 const shape = (v) => (Array.isArray(v) ? `list of ${v.length}` : v && typeof v === "object" ? "{" + Object.keys(v).slice(0, 8).join(", ") + "}" : typeof v);
+// Netlify API helper for a tracker on another site. Errors carry the status and Netlify's own message.
+async function api(path, token) {
+  const r = await fetch("https://api.netlify.com/api/v1/" + path, { headers: { Authorization: "Bearer " + token }, signal: AbortSignal.timeout(6000) });
+  if (r.ok) return r.json();
+  const t = await r.text().catch(() => ""); let m = t; try { m = JSON.parse(t).message || t; } catch {}
+  throw Object.assign(new Error(`HTTP ${r.status}${m && !/</.test(m) ? ": " + m.slice(0, 120) : ""}`), { status: r.status });
+}
+// Accepts the site ID, the site name, or its web address, and returns { id, name }.
+async function findSite(value, token) {
+  let v = value.replace(/^["']+|["']+$/g, "").trim().replace(/^https?:\/\//i, "").replace(/^app\.netlify\.com\/(sites|projects)\//i, "").split(/[/?#]/)[0];
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v) && !v.includes(".")) v += ".netlify.app";
+  try { const j = await api("sites/" + encodeURIComponent(v), token); return { id: j.id || j.site_id, name: j.name || v }; }
+  catch (e) {
+    if (e.status === 401) throw new Error("Netlify refused TRACKER_TOKEN. It may be wrong or expired. Create a new personal access token.");
+    if ([403, 404, 400, 422].includes(e.status)) throw new Error(`Netlify found no site for TRACKER_SITE_ID that this token can open (HTTP ${e.status}). Check the ID, and that the token is from the account that owns the tracker.`);
+    throw new Error("Could not reach Netlify to find the tracker site: " + e.message);
+  }
+}
+const GUESS = ["aurelia-utility-tracker", "aurelia-utility", "aurelia-tracker", "aurelia", "utility-tracker", "utility", "utilities", "tracker", "ut", "data", "readings", "store", "db", "state", "app"];
+async function otherStores(site, token) {
+  let err;
+  for (const q of ["?prefix=site%3A", "?prefix=site%3A&region=us-east-2", ""]) {
+    try { return ((await api(`blobs/${site.id}${q}`, token)).stores || []).filter((x) => !x.startsWith("deploy:")).map((x) => x.replace(/^site:/, "")); }
+    catch (e) { err = e; if (e.status === 401 || e.status === 403) break; }
+  }
+  // The list was refused: look for a store under the usual names.
+  const found = (await Promise.all(GUESS.map((name) => getStore({ name, siteID: site.id, token }).list().then((l) => (l.blobs.length ? name : null)).catch(() => null)))).filter(Boolean);
+  if (found.length) return found;
+  throw new Error(`Connected to the site "${site.name}", but Netlify did not list its saved data (${err.message}). Add TRACKER_STORE and TRACKER_KEY, or send the tracker's data function.`);
+}
 export async function loadTracker(seen = []) { // "seen" collects store, key and field names (never values) for the Check tracker button
-  const st = env("TRACKER_STORE"), key = env("TRACKER_KEY"), other = env("TRACKER_SITE_ID"), token = env("TRACKER_TOKEN");
-  if (!!other !== !!token) throw new Error(`${other ? "TRACKER_TOKEN" : "TRACKER_SITE_ID"} is missing in Netlify. Both are needed.`);
+  const st = env("TRACKER_STORE"), key = env("TRACKER_KEY"), given = env("TRACKER_SITE_ID"), token = env("TRACKER_TOKEN").replace(/^["']+|["']+$/g, "").replace(/^Bearer\s+/i, "");
+  if (!!given !== !!token) throw new Error(`${given ? "TRACKER_TOKEN" : "TRACKER_SITE_ID"} is missing in Netlify. Both are needed.`);
+  const site = given ? await findSite(given, token) : null, other = site?.id;
   // Same site: open the store directly. Tracker on another Netlify site: use its site ID and an access token.
   const open = (name) => (other ? getStore({ name, siteID: other, token }) : getStore(name));
   if (st && key) {
@@ -129,21 +160,18 @@ export async function loadTracker(seen = []) { // "seen" collects store, key and
     if (!t) throw new Error("TRACKER_STORE/TRACKER_KEY has no readings");
     return Object.assign(t, { from: st + " / " + key });
   }
-  let stores;
-  try {
-    stores = other
-      ? ((await getJson(`https://api.netlify.com/api/v1/blobs/${encodeURIComponent(other)}?prefix=site%3A`, { headers: { Authorization: "Bearer " + token } })).stores || []).map((x) => x.replace(/^site:/, ""))
-      : (await listStores()).stores;
-  } catch (e) {
-    throw new Error(/40[13]/.test(e.message) ? "Netlify refused TRACKER_TOKEN. It may be wrong, expired or from another account." : /404/.test(e.message) ? "Netlify found no site with this TRACKER_SITE_ID." : "Could not list the tracker's storage: " + e.message);
-  }
+  const stores = other ? await otherStores(site, token) : (await listStores()).stores;
   let best = null;
+  const sources = [], span = (t) => { const d = t.readings.filter((x) => !isMarker(x)).map((x) => x.d).sort(); return d.length ? `${d.length} readings, ${d[0]} to ${d[d.length - 1]}` : "no readings"; };
   const keep = (t, from) => { if (t && (!best || latest(t) > latest(best) || (latest(t) === latest(best) && t.readings.length > best.readings.length))) best = Object.assign(t, { from }); };
   for (const name of stores.filter((x) => x !== "energy-tip").slice(0, 10)) {
     const s = open(name), { blobs } = await s.list(), read = (b) => s.get(b.key, { type: "json" }).catch(() => null);
     const first = await Promise.all(blobs.slice(0, 15).map(read));
     seen.push(`${name}: ${blobs.length} item${blobs.length === 1 ? "" : "s"}` + first.slice(0, 5).map((j, i) => `; ${blobs[i].key} = ${shape(j)}`).join(""));
-    first.forEach((j, i) => keep(asTracker(j), name + " / " + blobs[i].key));
+    const sets = first.map((j) => asTracker(j));
+    sets.forEach((t, i) => { if (t) { sources.push(`${name} / ${blobs[i].key}: ${span(t)}`); keep(t, name + " / " + blobs[i].key); } });
+    const monthly = sets.filter((t, i) => t && /(^|\D)20\d\d-?(0[1-9]|1[0-2])(\D|$)/.test(blobs[i].key)); // one item per month: join them
+    if (monthly.length > 1) keep({ readings: monthly.flatMap((t) => t.readings), budgets: Object.assign({}, ...monthly.map((t) => t.budgets)), occupancy: Object.assign({}, ...monthly.map((t) => t.occupancy)) }, name + " (monthly items)");
     if (first.some(row)) { // each reading saved as its own item
       const all = [...first];
       for (let i = 15; i < Math.min(blobs.length, 3000); i += 50) all.push(...(await Promise.all(blobs.slice(i, i + 50).map(read))));
@@ -153,13 +181,22 @@ export async function loadTracker(seen = []) { // "seen" collects store, key and
       first.forEach((j, i) => { if (/budget/i.test(blobs[i].key) && j && typeof j === "object") best.budgets = j.budgets || j; if (/occupan/i.test(blobs[i].key) && j && typeof j === "object") best.occupancy = j.occupancy || j; });
     }
   }
-  if (!best) throw new Error(!other && !stores.filter((x) => x !== "energy-tip").length ? "This site is separate from the Utility Tracker, so it needs TRACKER_SITE_ID and TRACKER_TOKEN in Netlify." : other && !stores.length ? "The tracker site has no saved data in Netlify Blobs. Its readings may be stored somewhere else, or the site ID is for a different site." : "Storage was found, but no readings were recognized in it.");
+  if (!best) throw new Error(!other && !stores.filter((x) => x !== "energy-tip").length ? "This site is separate from the Utility Tracker, so it needs TRACKER_SITE_ID and TRACKER_TOKEN in Netlify." : other && !stores.length ? `The site "${site.name}" has no saved data in Netlify Blobs. If that is not the tracker, correct TRACKER_SITE_ID. If it is, its readings are stored somewhere else.` : "Storage was found, but no readings were recognized in it.");
   console.log(`Tracker data read from ${best.from}: ${best.readings.length} rows, newest ${latest(best)}`);
-  return best;
+  return Object.assign(best, { sources });
 }
 export async function checkTracker() {
   const seen = [];
-  try { const t = await loadTracker(seen), n = t.readings.filter((x) => !isMarker(x)).length; return { ok: true, text: `Connected. ${n} readings found, the newest dated ${shortDay(latest(t) || ymdIn(ZONE))}.` }; }
+  try {
+    const t = await loadTracker(seen), real = t.readings.filter((x) => !isMarker(x)), last = latest(t) || ymdIn(ZONE), m = last.slice(0, 7);
+    // Which days are logged, without any values, so gaps are easy to see.
+    const list = [m, prevM(m)].map((mm) => monthName(mm) + "\n" + UTILS.map(({ u, name }) => {
+      const mine = real.filter((x) => x.u === u && x.d.startsWith(mm)), d = [...new Set(mine.map((x) => +x.d.slice(8)))].sort((a, b) => a - b), out = [];
+      for (const k of d) { const g = out[out.length - 1]; if (g && g[1] === k - 1) g[1] = k; else out.push([k, k]); }
+      return `${name}: ` + (d.length ? `${mine.length} ${mine.length === 1 ? "entry" : "entries"}, day ${out.map(([a, b]) => (a === b ? a : a + "-" + b)).join(", ")}` : "none");
+    }).join("\n")).join("\n\n");
+    return { ok: true, text: `Connected. ${real.length} readings found, the newest dated ${shortDay(last)}.\n\n${list}` + (t.sources?.length > 1 ? "\n\nRead from " + t.from + ". All data found:\n" + t.sources.slice(0, 8).join("\n") : "") };
+  }
   catch (e) { return { ok: false, text: String(e.message).slice(0, 300), seen: seen.slice(0, 10).map((x) => x.slice(0, 400)) }; }
 }
 // Runs the tracker's own calculation, one utility at a time, up to that utility's last logged day.
@@ -174,10 +211,16 @@ export function readTracker(raw, yesterday) {
     const a = days(m), b = days(p), Np = Math.min(N, dim(p));
     x.upTo = inMonth ? upTo : null; x.why = "";
     if (!a) x.why = "No readings this month";
-    else if (!b) x.why = "No readings last month to compare";
-    else if (u === "water" && x.flags.some((k) => k.lvl === "info")) x.why = "Units' water deducted in only one of the two months";
+    else if (b && u === "water" && x.flags.some((k) => k.lvl === "info")) x.why = "Units' water deducted in only one of the two months";
     else if (a / N < 0.9) x.why = `Only ${a} of ${N} days logged`;
-    else if (b / Np < 0.9) x.why = `Last month has only ${b} of ${Np} days logged`;
+    else if (b / Np < 0.9) { // last month's same days are not all logged: compare daily averages instead, where that is fair
+      const pd = new Set(own.filter((k) => k.d.startsWith(p)).map((k) => k.d)).size, pm = monthName(p).split(" ")[0], P = dim(p);
+      x.avg = x.mtd.c / N;
+      const total = pd > 0 && pd <= 3 && x.avg > 0 && x.prvFull.c / pd > x.avg * 8; // one large entry: a total for the month, not a day
+      const prevAvg = total ? x.prvFull.c / P : pd >= 5 && !(u === "water" && raw.readings.some((k) => k.id === RES_PREFIX + p)) ? x.prvFull.c / pd : null;
+      if (prevAvg > 0) { x.dAvg = (x.avg / prevAvg - 1) * 100; x.basisNote = total ? `daily average vs ${pm} total` : `daily average vs ${pd} logged days in ${pm}`; }
+      x.why = pd ? `${pm} has ${pd} of ${P} days logged` : `No ${pm} readings to compare`;
+    }
     if (x.why) x.dU = x.dC = null; // a percentage from incomplete data would mislead
     if (!a || a / N < 0.9) x.proj = null;
     // entries that look wrong
@@ -324,7 +367,7 @@ Scope: electricity and water are common area only. LPG is paid directly by the r
 
 Rules:
 - Use only numbers found in the JSON. Never invent readings, savings, percentages, equipment or causes.
-- If data is missing, marked stale or has no comparison, do not draw conclusions from it. Never say use is up or down unless change_vs_same_days_last_month_pct is given.
+- If data is missing, marked stale or has no comparison, do not draw conclusions from it. Never say use is up or down unless change_vs_same_days_last_month_pct or change_in_daily_average_vs_last_month_pct is given.
 - Do not write any other number, including durations or targets you made up.
 - Condensation margin is surface (or air) temperature minus dew point: under 1 °C is high risk, under 3 °C is watch.
 - Never recommend lowering an AC setpoint to fix condensation, or free cooling with humid outside air. Common-area cooling is 24 °C in peak daytime hours.
@@ -372,7 +415,7 @@ function context({ rep, locs, fc, today }) {
     utilities: rep ? { month: rep.monthLabel, currency: "PHP", occupancy_pct: rep.occupancy, entries_to_check: rep.checks, items: rep.utilities.map((x) => ({
       name: x.name, unit: x.unit, figures_up_to: x.upTo, last_logged_day_use: x.today.length ? r2(x.today.reduce((a, t) => a + t.c, 0)) : null,
       month_to_date_use: x.mtd.n ? r2(x.mtd.c) : null, month_to_date_cost: x.mtd.n ? r2(x.mtd.cost) : null,
-      change_vs_same_days_last_month_pct: r2(x.dU), no_comparison_because: x.why || undefined, monthly_budget: x.budget, budget_used_pct: r2(x.pctUsed), projected_month_cost: r2(x.proj),
+      change_vs_same_days_last_month_pct: r2(x.dU), no_same_day_comparison_because: x.why || undefined, change_in_daily_average_vs_last_month_pct: x.dAvg != null ? r2(x.dAvg) : undefined, daily_average_basis: x.basisNote, average_per_day: x.avg ? r2(x.avg) : undefined, monthly_budget: x.budget, budget_used_pct: r2(x.pctUsed), projected_month_cost: r2(x.proj),
       ...(x.u === "water" && x.net !== null ? { billed_total: r2(x.gross), units_deducted: r2(x.ded) } : {}) })) } : "not available today",
     condensation: locs ? locs.slice(0, 10).map((l) => ({ location: l.name, temp_c: r2(l.T), rh_pct: r2(l.RH), dew_point_c: r2(l.dew), margin_c: r2(l.margin), margin_from: l.surface ? "surface" : "air", ac_status: l.acStatus, stale_over_24h: l.stale })) : "not available today",
     forecast_7_days: fc ? fc.map((d) => ({ date: d.d, low_c: r2(d.lo), high_c: r2(d.hi), max_rh_pct: r2(d.rh), max_dew_point_c: r2(d.dew), rain_mm: r2(d.mm) })) : "not available today",
@@ -408,7 +451,7 @@ export function renderEmail({ tip, rep, locs, fc, today, sample }, src = (n) => 
   const top = (a) => { const [t, bg, fg] = PR[a.priority]; return `<td class="half" width="50%" valign="top" style="padding:9px 10px"><table role="presentation" cellpadding="0" cellspacing="0"><tr><td width="44" valign="top"><img src="${src(a.icon)}" width="34" height="34" alt="" style="display:block;border:0"></td><td valign="top" style="${SANS}font-size:15px;line-height:1.45;color:#5c4e42"><b style="color:${C.ink}">${esc(a.title)}</b> &nbsp;<span style="display:inline-block;background:${bg};color:${fg};font-size:10px;font-weight:700;letter-spacing:.4px;line-height:13px;padding:1px 6px">${t}</span><br>${esc(a.text)}</td></tr></table></td>`; };
   const l = locs?.find((x) => !x.stale), f = fc?.[0];
   const rain = rainReminder(fc), [rt, rb, rf] = PR[rain.priority];
-  const util = (x) => `<td class="u" width="33%" valign="top" style="padding:7px 10px;border-right:1px solid ${C.soft};border-top:3px solid ${UC[x.u]};${SANS}font-size:14px;line-height:1.45;color:#5c4e42"><b style="color:${C.ink}">${x.name}</b>${x.upTo ? ` <span style="font-size:12px;color:${C.muted}">to ${shortDay(x.upTo)}</span>` : ""}<br>${x.mtd.n ? `<b style="font-size:18px;color:${C.ink}">${num(x.mtd.c, 0)} ${x.unit}</b> &nbsp;₱${num(x.mtd.cost, 0)}<br>` : ""}${x.why ? `<span style="color:${C.muted}">${x.why}</span>` : `<span style="color:${Math.abs(x.dU) < 1 ? C.muted : x.dU > 0 ? C.bad : C.ok}">${x.dU >= 0 ? "▲" : "▼"} ${num(Math.abs(x.dU), 1)}%</span> vs last month`}<br>${x.u === "lpg" ? "Paid by residents" : x.budget ? `<span style="color:${x.pctUsed > 100 ? C.bad : "#5c4e42"}">${num(x.pctUsed, 0)}% of ₱${num(x.budget, 0)} budget</span>` : "Budget not set"}</td>`;
+  const util = (x) => `<td class="u" width="33%" valign="top" style="padding:7px 10px;border-right:1px solid ${C.soft};border-top:3px solid ${UC[x.u]};${SANS}font-size:14px;line-height:1.45;color:#5c4e42"><b style="color:${C.ink}">${x.name}</b>${x.upTo ? ` <span style="font-size:12px;color:${C.muted}">to ${shortDay(x.upTo)}</span>` : ""}<br>${x.mtd.n ? `<b style="font-size:18px;color:${C.ink}">${num(x.mtd.c, 0)} ${x.unit}</b> &nbsp;₱${num(x.mtd.cost, 0)}<br>` : ""}${x.avg ? `Average ${num(x.avg, x.avg < 100 ? 1 : 0)} ${x.unit} a day<br>${x.dAvg != null ? `<span style="color:${Math.abs(x.dAvg) < 1 ? C.muted : x.dAvg > 0 ? C.bad : C.ok}">${x.dAvg >= 0 ? "▲" : "▼"} ${num(Math.abs(x.dAvg), 1)}%</span> <span style="font-size:12px;color:${C.muted}">${x.basisNote}</span>` : `<span style="font-size:12px;color:${C.muted}">${x.why}</span>`}` : x.why ? `<span style="color:${C.muted}">${x.why}</span>` : `<span style="color:${Math.abs(x.dU) < 1 ? C.muted : x.dU > 0 ? C.bad : C.ok}">${x.dU >= 0 ? "▲" : "▼"} ${num(Math.abs(x.dU), 1)}%</span> vs last month`}<br>${x.u === "lpg" ? "Paid by residents" : x.budget ? `<span style="color:${x.pctUsed > 100 ? C.bad : "#5c4e42"}">${num(x.pctUsed, 0)}% of ₱${num(x.budget, 0)} budget</span>${x.avg && x.proj ? `<br><span style="color:${x.proj > x.budget ? C.bad : "#5c4e42"}">Month-end pace: ₱${num(x.proj, 0)} (${num((x.proj / x.budget) * 100, 0)}%)</span>` : ""}` : "Budget not set"}</td>`;
   const facts = [["Closest to condensation", l ? `${esc(cut(l.name, 26))}<br>${f1(l.margin)} °C margin (${RISK[l.level][0].toLowerCase()})` : locs?.length ? "No reading in the last 24 hours" : "Not available today"],
     ["Today's forecast, BGC", f ? `High ${Math.round(f.hi)} °C, rain ${num(f.mm, 0)} mm<br>Dew point up to ${Math.round(f.dew)} °C` : "Not available today"],
     ["Week ahead", fc?.length ? (() => { const h = fc.reduce((a, b) => (b.dew > a.dew ? b : a)), r = fc.reduce((a, b) => (b.mm > a.mm ? b : a)), d = (x) => new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "short", day: "numeric" }).format(new Date(x + "T12:00:00Z")); return `Most humid: ${d(h.d)}<br>${r.mm >= 1 ? `Most rain: ${d(r.d)} (${num(r.mm, 0)} mm)` : "Little or no rain"}`; })() : "Not available today"]];
@@ -423,7 +466,7 @@ export function renderEmail({ tip, rep, locs, fc, today, sample }, src = (n) => 
   b += `<tr><td style="padding:10px 14px 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${C.tint};border:1px solid ${C.line};border-left:4px solid ${rb}"><tr><td width="44" valign="top" style="padding:9px 0 9px 12px"><img src="${src("rain")}" width="34" height="34" alt="" style="display:block;border:0"></td><td valign="top" style="padding:9px 12px 9px 6px;${SANS}font-size:15px;line-height:1.4;color:#5c4e42"><b style="color:${C.ink}">Reminder: rainwater collector</b> &nbsp;<span style="display:inline-block;background:${rb};color:${rf};font-size:9px;font-weight:700;letter-spacing:.4px;line-height:13px;padding:1px 6px">${rt}</span><br>${esc(rain.text)}</td></tr></table></td></tr>`;
   b += `<tr><td style="padding:12px 14px 0"><div style="${SANS}font-size:12px;font-weight:700;color:${C.tanDark};padding-bottom:5px">${rep ? `Utilities, ${rep.monthLabel} to date` : "Utilities"}</div>${rep ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#ffffff;border:1px solid ${C.line}"><tr>${rep.utilities.map(util).join("")}</tr></table>${rep.checks.length ? `<div style="${SANS}font-size:12px;line-height:1.45;color:${C.bad};padding-top:5px"><b>Check in the tracker:</b> ${esc(rep.checks.slice(0, 2).join(" "))}</div>` : ""}` : `<div style="${SANS}font-size:12px;color:${C.muted}">The tracker readings could not be loaded this morning.</div>`}</td></tr>`;
   b += `<tr><td style="padding:8px 14px 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>${facts.map(([h, v]) => `<td class="q" width="33%" valign="top" style="padding:7px 6px 0 0;${SANS}font-size:14px;line-height:1.45;color:${C.ink}"><span style="font-size:12px;color:${C.muted}">${h}</span><br>${v}</td>`).join("")}</tr></table></td></tr>`;
-  b += `<tr><td style="padding:12px 14px 16px;${SANS}font-size:11px;line-height:1.5;color:${C.muted}">Utility figures come from the Aurelia Utility Tracker, compared with the same days last month. Electricity and water are common area only. Follow site procedures and permits before working on equipment.</td></tr>`;
+  b += `<tr><td style="padding:12px 14px 16px;${SANS}font-size:11px;line-height:1.5;color:${C.muted}">Utility figures come from the Aurelia Utility Tracker${rep?.utilities.some((x) => x.dU != null) ? ", compared with the same days last month" : ""}. Electricity and water are common area only. Follow site procedures and permits before working on equipment.</td></tr>`;
   const css = `@page{size:A4;margin:9mm}@media print{*{-webkit-print-color-adjust:exact;print-color-adjust:exact}body,body>table{background:#ffffff!important}body{zoom:.64}}@media screen and (max-width:900px){.st{display:block!important;width:100%!important;box-sizing:border-box;padding-left:4px!important;padding-right:4px!important}.gap{display:none!important}.sp{height:auto!important;padding:9px 0;border-bottom:1px solid ${C.line}}.sp div{font-size:15px!important;line-height:21px!important}.half{display:block!important;width:100%!important;box-sizing:border-box}.half td{font-size:15px!important}.u,.q{display:block!important;width:100%!important;box-sizing:border-box}.g{width:320px!important}.t{font-size:20px!important;letter-spacing:1px!important}}`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Daily Energy-Saving Tips</title><style>${css}</style></head><body style="margin:0;padding:0;background:${C.cream}"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${C.cream}"><tr><td align="center" style="padding:0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:960px;background:${C.page}">${b}</table></td></tr></table></body></html>`;
 }
