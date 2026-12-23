@@ -4,6 +4,7 @@
 import nodemailer from "nodemailer";
 import { getStore, listStores } from "@netlify/blobs";
 
+export const VERSION = "15"; // shown on the settings page and in test emails
 export const config = { schedule: "*/15 * * * *" }; // looks every 15 minutes whether today's email is due
 
 const ZONE = "Asia/Manila", LAT = 14.5365, LON = 121.049;
@@ -355,7 +356,8 @@ const MESSAGES = [
 ];
 export const plainMessage = (today) => MESSAGES[dayNo(today) % MESSAGES.length];
 // A saving tip must not push equipment harder or lower a setpoint.
-const wasteful = (t) => t.split(/[.;]/).some((p) => !/\b(avoid|never|not|don.t|instead of|without|rather than)\b/i.test(p) &&
+const unsafe = (t) => /\b(pool|jacuzzi)\b[^.;]*\bvfds?\b|\bvfds?\b[^.;]*\b(pool|jacuzzi)\b/i.test(t) || /\bbrakes?\b/i.test(t); // pool VFDs are not confirmed, and lift brakes are for the lift contractor
+const wasteful = (t) => unsafe(t) || t.split(/[.;]/).some((p) => !/\b(avoid|never|not|don.t|instead of|without|rather than)\b/i.test(p) &&
   (/\b(full|max|maximum|higher|top)\b[^,]*\bspeeds?\b/i.test(p) && !/\b(check|if|whether|why)\b/i.test(p) || /\b(increase|raise|boost)\b[^,]*\b(speed|pressure|brightness|frequency)\b/i.test(p) || /\b(lower|reduce|decrease|drop)\b[^,]*\b(set ?-?points?|temperature)\b/i.test(p)));
 // Built-in tips for today: live conditions first, then the daily habits.
 export function plainTips({ rep, locs, fc, today }) {
@@ -393,6 +395,7 @@ Rules:
 - Never recommend switching off life-safety, smoke control, fire or ventilation equipment.
 - Every tip must save energy or water, or keep equipment efficient. Never suggest running fans, pumps or lights at full, maximum or higher speed or output: on a VFD, slower saves energy.
 - "message" is a short, warm motivational note to the team, built on JSON.message_theme and suited to the day. Sound like a considerate chief engineer. No clichés, no quotes from famous people, no numbers, no greeting, and no claims about results or work the team has done.
+- Do not mention a VFD on the pool or jacuzzi pumps. Leave elevator brakes, controls and other mechanical work to the lift contractor.
 - Give a reason from the weather only when it truly explains the action. Never suggest slowing ventilation because the day is hot.
 - Plain, professional English. Each tip is one specific action the team can do today. No mention of AI.
 - Where today's data matters to a location, use it. Vary the actions from day to day using the date.
@@ -468,15 +471,18 @@ const LEFT = [33, 164, 274, 449], RIGHT = [68, 181, 293, 478];
 // Columns that sit side by side while there is "room" px for them, and stack at full width when there is not.
 // "share" (such as 50%) makes them fill the row. Columns wider than a phone never force the page wider.
 // It works without media queries, which Outlook mobile and some Gmail accounts ignore. Outlook for Windows uses the table cells in the comments.
-const col = (w, room, html, dir = "ltr", share = "") => `<div dir="${dir}" style="display:inline-block;vertical-align:top;text-align:left;box-sizing:border-box;${w > 300 && !share ? `width:100%;max-width:${w}px` : `width:${Math.min(w, 290)}px;width:calc((${room}px - 100%) * 999);min-width:${share || w + "px"};max-width:100%`}">${html}</div>`;
+const col = (w, room, html, dir = "ltr", share = "") => `<div dir="${dir}" style="display:inline-block;vertical-align:top;text-align:left;box-sizing:border-box;${w > 300 && !share ? `width:100%;max-width:${w}px` : `width:${Math.min(w, 290)}px;width:calc(${room * 999}px - 99900%);min-width:${share || w + "px"};max-width:100%`}">${html}</div>`;
 const mso = (t) => `<!--[if mso]>${t}<![endif]-->`;
 const cols = (cells, room, dir = "ltr", share = "") => `<div style="font-size:0;line-height:0;text-align:center">${mso(`<table role="presentation" align="center" cellpadding="0" cellspacing="0" dir="${dir}"><tr>`)}${cells.map(([w, html, d]) => mso(`<td width="${w}" valign="top">`) + col(w, room, html, d, share) + mso("</td>")).join("")}${mso("</tr></table>")}</div>`;
-// Keeps a row at least "h" px high in the side columns, and lets it shrink to its text on phones.
-const strut = (h) => (h > 0 ? `<div style="float:left;width:0;font-size:0;line-height:0;padding-top:calc((300px - 100%) * ${(h / 72).toFixed(3)})"></div>` : "");
+// One row of the side columns: at least "h" px high beside the picture, and only as high as its text on phones.
+// Three ways, because mail apps differ: a table row for Outlook on Windows, a rule in the style sheet, and a spacer sized by width.
+const HEIGHTS = [...new Set([LEFT, RIGHT].flatMap((ys) => [ys[0] - 10, ...ys.slice(1).map((y, k) => y - ys[k])]))];
+const sideRow = (h, html) => mso(`<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td height="${h || 60}" valign="top" style="height:${h || 60}px;padding:0 8px;mso-line-height-rule:exactly">`)
+  + `<div${h ? ` class="h${h}"` : ""} style="overflow:hidden">${h ? `<!--[if !mso]><!--><div style="float:left;width:0;font-size:0;line-height:0;padding-top:calc(${Math.round((300 * h) / 72)}px - ${((100 * h) / 72).toFixed(2)}%)"></div><!--<![endif]-->` : ""}${html || mso(`<span style="font-size:1px;line-height:1px">&nbsp;</span>`)}</div>` + mso("</td></tr></table>");
 
-export function renderEmail({ tip, rep, locs, fc, today, sample }, src = (n) => "cid:" + n) {
+export function renderEmail({ tip, rep, locs, fc, today, sample, test }, src = (n) => "cid:" + n) {
   const spot = (i) => `<div style="${SANS}font-size:16px;font-weight:700;line-height:20px;color:${C.ink}"><span class="n" style="color:${C.tanDark}">${i + 1}.</span> ${esc(SPOTS[i].h)}</div><div style="${SANS}font-size:14px;line-height:19px;color:#5c4e42;padding-top:3px">${esc(tip.spots[i])}</div>`;
-  const side = (from, ys) => `<div style="padding:0 8px;line-height:normal"><div style="overflow:hidden">${strut(ys[0] - 10)}</div>${ys.map((y, k) => `<div style="overflow:hidden">${strut(ys[k + 1] ? ys[k + 1] - y : 0)}<div style="padding-bottom:12px">${spot(from + k)}</div></div>`).join("")}</div>`;
+  const side = (from, ys) => `<div style="padding:0 8px;line-height:normal">${sideRow(ys[0] - 10, "")}${ys.map((y, k) => sideRow(ys[k + 1] ? ys[k + 1] - y : 0, `<div style="padding-bottom:12px">${spot(from + k)}</div>`)).join("")}</div>`;
   const top = (a) => { const [t, bg, fg] = PR[a.priority]; return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td width="44" valign="top" style="padding:9px 0 9px 10px"><img src="${src(a.icon)}" width="34" height="34" alt="" style="display:block;border:0"></td><td valign="top" style="padding:9px 10px 9px 6px;${SANS}font-size:15px;line-height:1.45;color:#5c4e42"><b style="color:${C.ink}">${esc(a.title)}</b> &nbsp;<span style="display:inline-block;background:${bg};color:${fg};font-size:10px;font-weight:700;letter-spacing:.4px;line-height:13px;padding:1px 6px">${t}</span><br>${esc(a.text)}</td></tr></table>`; };
   const l = locs?.find((x) => !x.stale), f = fc?.[0];
   const rain = rainReminder(fc), [rt, rb, rf] = PR[rain.priority];
@@ -486,7 +492,7 @@ export function renderEmail({ tip, rep, locs, fc, today, sample }, src = (n) => 
     ["Week ahead", fc?.length ? (() => { const h = fc.reduce((a, b) => (b.dew > a.dew ? b : a)), r = fc.reduce((a, b) => (b.mm > a.mm ? b : a)), d = (x) => new Intl.DateTimeFormat("en-GB", { timeZone: "UTC", weekday: "short", day: "numeric" }).format(new Date(x + "T12:00:00Z")); return `Most humid: ${d(h.d)}<br>${r.mm >= 1 ? `Most rain: ${d(r.d)} (${num(r.mm, 0)} mm)` : "Little or no rain"}`; })() : "Not available today"]];
   let b = "";
   if (sample) b += `<tr><td style="padding:5px 16px;background:${C.warn};${SANS}font-size:12px;font-weight:700;color:${C.espresso}">PREVIEW: sample figures, not real readings</td></tr>`;
-  b += `<tr><td align="center" style="padding:24px 14px 20px;background:${C.espresso};border-bottom:3px solid ${C.tan}"><div class="t" style="${SERIF}font-size:21px;letter-spacing:1px;line-height:1.3;color:${C.cream}">DAILY ENERGY-SAVING TIPS<br>FOR AURELIA RESIDENCES</div><div style="${SANS}font-size:14px;color:${C.tan};padding-top:7px">${esc(prettyDate(today))}</div></td></tr>`;
+  b += `<tr><td align="center" style="padding:24px 14px 20px;background:${C.espresso};border-bottom:3px solid ${C.tan}"><div class="t" style="${SERIF}font-size:21px;mso-ansi-font-size:24pt;letter-spacing:1px;line-height:1.3;color:${C.cream}">DAILY ENERGY-SAVING TIPS<br>FOR AURELIA RESIDENCES</div><div style="${SANS}font-size:14px;color:${C.tan};padding-top:7px">${esc(prettyDate(today))}</div></td></tr>`;
   const hr = manila(Date.now()).min / 60, hi = hr < 12 ? "Good morning" : hr < 18 ? "Good afternoon" : "Good evening";
   b += `<tr><td style="padding:20px 14px 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${C.tint};border-left:4px solid ${C.tan}"><tr><td style="padding:14px 18px"><div style="${SERIF}font-size:19px;line-height:1.35;color:${C.ink}">${hi}, Team!</div><div style="${SANS}font-size:16px;line-height:1.55;color:#4a3d33;padding-top:4px">${esc(tip.message)}</div></td></tr></table></td></tr>`;
   // The inner right-to-left group puts the picture first on phones and in the middle on wide screens.
@@ -497,8 +503,8 @@ export function renderEmail({ tip, rep, locs, fc, today, sample }, src = (n) => 
   b += `<tr><td style="padding:10px 14px 0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${C.tint};border:1px solid ${C.line};border-left:4px solid ${rb}"><tr><td width="44" valign="top" style="padding:9px 0 9px 12px"><img src="${src("rain")}" width="34" height="34" alt="" style="display:block;border:0"></td><td valign="top" style="padding:9px 12px 9px 6px;${SANS}font-size:15px;line-height:1.4;color:#5c4e42"><b style="color:${C.ink}">Reminder: rainwater collector</b> &nbsp;<span style="display:inline-block;background:${rb};color:${rf};font-size:9px;font-weight:700;letter-spacing:.4px;line-height:13px;padding:1px 6px">${rt}</span><br>${esc(rain.text)}</td></tr></table></td></tr>`;
   b += `<tr><td style="padding:12px 14px 0"><div style="${SANS}font-size:12px;font-weight:700;color:${C.tanDark};padding-bottom:5px">${rep ? `Utilities, ${rep.monthLabel} to date` : "Utilities"}</div>${rep ? `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#ffffff;border:1px solid ${C.line}"><tr><td>${cols(rep.utilities.map((x) => [305, util(x)]), 640, "ltr", "33.33%")}</td></tr></table>${rep.checks.length ? `<div style="${SANS}font-size:12px;line-height:1.45;color:${C.bad};padding-top:5px"><b>Check in the tracker:</b> ${esc(rep.checks.slice(0, 2).join(" "))}</div>` : ""}` : `<div style="${SANS}font-size:12px;color:${C.muted}">The tracker readings could not be loaded this morning.</div>`}</td></tr>`;
   b += `<tr><td style="padding:8px 14px 0">${cols(facts.map(([h, v]) => [305, `<div style="padding:7px 10px 0 0;${SANS}font-size:14px;line-height:1.45;color:${C.ink}"><span style="font-size:12px;color:${C.muted}">${h}</span><br>${v}</div>`]), 640, "ltr", "33.33%")}</td></tr>`;
-  b += `<tr><td style="padding:12px 14px 16px;${SANS}font-size:11px;line-height:1.5;color:${C.muted}">Utility figures come from the Aurelia Utility Tracker${rep?.utilities.some((x) => x.dU != null) ? ", compared with the same days last month" : ""}. Electricity and water are common area only. Follow site procedures and permits before working on equipment.</td></tr>`;
-  const css = `@page{size:A4;margin:9mm}@media print{*{-webkit-print-color-adjust:exact;print-color-adjust:exact}body,body>table{background:#ffffff!important}body{zoom:.64}.t{font-size:32px!important}}@media screen and (min-width:901px){.t{font-size:32px!important;letter-spacing:3px!important}}`;
+  b += `<tr><td style="padding:12px 14px 16px;${SANS}font-size:11px;line-height:1.5;color:${C.muted}">Utility figures come from the Aurelia Utility Tracker${rep?.utilities.some((x) => x.dU != null) ? ", compared with the same days last month" : ""}. Electricity and water are common area only. Follow site procedures and permits before working on equipment.${test ? ` Test email, version ${VERSION}.` : ""}</td></tr>`;
+  const css = `@page{size:A4;margin:9mm}@media print{*{-webkit-print-color-adjust:exact;print-color-adjust:exact}body,body>table{background:#ffffff!important}body{zoom:.64}.t{font-size:32px!important}}@media screen and (min-width:1000px){${HEIGHTS.map((h) => `.h${h}{min-height:${h}px!important}`).join("")}.t{font-size:32px!important;letter-spacing:3px!important}}`;
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><meta name="supported-color-schemes" content="light"><title>Daily Energy-Saving Tips</title><style>${css}</style></head><body style="margin:0;padding:0;background:${C.cream}"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${C.cream}"><tr><td align="center" style="padding:0"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:960px;background:${C.page}">${b}</table></td></tr></table></body></html>`;
 }
 export const renderPlain = ({ tip, today, fc }) => [`DAILY ENERGY-SAVING TIPS FOR AURELIA RESIDENCES - ${prettyDate(today)}`, "", tip.message, "", "TOP TIPS FOR TODAY", ...tip.top.map((a) => `- [${PR[a.priority][0]}] ${a.title}: ${a.text}`), "", "REMINDER: RAINWATER COLLECTOR", rainReminder(fc).text, "", "AROUND THE BUILDING", ...SPOTS.map((s, i) => `${i + 1}. ${s.h}: ${tip.spots[i]}`)].join("\n");
@@ -572,7 +578,7 @@ export async function sendTip(team, test = false) {
   const data = await build();
   const m = {
     team, // sent as BCC, so addresses stay private
-    subject: `${test ? "[Test] " : ""}Aurelia Residences Energy Tips for the day! ${prettyDate(data.today)}`, html: renderEmail(data),
+    subject: `${test ? "[Test] " : ""}Aurelia Residences Energy Tips for the day! ${prettyDate(data.today)}`, html: renderEmail({ ...data, test }),
     pics: [...new Set(["tower", "rain", ...data.tip.top.map((a) => a.icon)])],
   };
   if (outlook) await sendOutlook(ms, m);

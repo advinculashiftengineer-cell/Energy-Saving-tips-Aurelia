@@ -2,7 +2,7 @@
 // Protected by the TIP_PIN variable in Netlify (at least 6 characters).
 import { getStore } from "@netlify/blobs";
 import { createHash, timingSafeEqual } from "node:crypto";
-import { checkTracker, loadSettings, manila, mins, sendTip } from "./energy-tip.mjs";
+import { VERSION, checkTracker, loadSettings, manila, mins, sendTip } from "./energy-tip.mjs";
 
 export const config = { path: "/energy-tip" };
 
@@ -52,7 +52,7 @@ export default async (req) => {
   }
   const set = await loadSettings(), has = (...n) => n.some((x) => process.env[x]);
   const missing = [!has("GMAIL_USER", "SMTP_USER", "EMAIL_USER") && "GMAIL_USER", !has("GMAIL_APP_PASSWORD", "GMAIL_PASS", "SMTP_PASS", "EMAIL_PASS") && "GMAIL_APP_PASSWORD", !has("GEMINI_API_KEY", "GOOGLE_API_KEY") && "GEMINI_API_KEY", !has("MONITOR_URL") && "MONITOR_URL", !has("MONITOR_PIN", "TEAM_PIN") && "MONITOR_PIN"].filter(Boolean);
-  return json({ ...set, missing, next: nextSend(set.time, await store.get("log", { type: "json" })) });
+  return json({ ...set, missing, version: VERSION, next: nextSend(set.time, await store.get("log", { type: "json" })) });
 };
 
 const PAGE = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Energy tips settings</title><style>
@@ -67,7 +67,7 @@ li button{padding:8px 12px;font-size:14px;font-weight:400}#tl{margin-top:24px;pa
 <h1>ENERGY TIPS SETTINGS</h1><p>When the daily energy-saving tips go out, and who receives them.</p>
 <section><form id="f1"><label for="pin">PIN</label><div class="r"><input id="pin" type="password" autocomplete="current-password" required><button id="open">Open</button></div></form>
 <div id="ed" hidden><label for="tm">Send every day at (Manila time)</label><select id="tm"></select><p id="nx"></p><form id="f2"><label for="em">Add an email address</label><div class="r"><input id="em" type="text" inputmode="email" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="name@example.com"><button class="g">Add</button></div></form>
-<ul id="ls"></ul><div class="r"><button id="sv" type="button">Save</button></div><label for="tt" id="tl">Also send the test to (optional)</label><div class="r"><input id="tt" type="text" inputmode="email" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="you@work.com"><button id="ts" type="button" class="g">Send test to me</button></div></div><div id="ck" hidden><button id="cb" type="button" class="g">Check tracker</button><p id="ct" role="status"></p></div><p id="m" role="status"></p></section></main><script>
+<ul id="ls"></ul><div class="r"><button id="sv" type="button">Save</button></div><label for="tt" id="tl">Also send the test to (optional)</label><div class="r"><input id="tt" type="text" inputmode="email" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="you@work.com"><button id="ts" type="button" class="g">Send test to me</button></div></div><div id="ck" hidden><button id="cb" type="button" class="g">Check tracker</button><p id="ct" role="status"></p></div><p id="m" role="status"></p></section><p id="vr" style="font-size:13px;margin-top:14px"></p></main><script>
 var L=[],pin="",dirty=false,$=function(i){return document.getElementById(i)},RE=/^[^\\s@,;<>"]{1,64}@[^\\s@,;<>"]{1,200}\\.[a-z]{2,}$/;
 for(var i=0;i<96;i++){var H=Math.floor(i/4),M=("0"+i%4*15).slice(-2),o=document.createElement("option");o.value=("0"+H).slice(-2)+":"+M;o.textContent=(H%12||12)+":"+M+(H<12?" AM":" PM");$("tm").append(o)}
 function fill(j){L=j.to;$("tm").value=j.time;$("nx").textContent="Next email: "+j.next+".";draw()}
@@ -77,7 +77,7 @@ function draw(){$("ls").textContent="";if(!L.length){var e=document.createElemen
 L.forEach(function(x){var li=document.createElement("li"),s=document.createElement("span"),b=document.createElement("button");s.textContent=x;b.type="button";b.className="g";b.textContent="Remove";b.setAttribute("aria-label","Remove "+x);b.onclick=function(){L=L.filter(function(y){return y!==x});dirty=true;draw();msg("Press Save to keep this change.")};li.append(s,b);$("ls").append(li)})}
 function call(o){o.pin=pin;return fetch(location.pathname,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(o)}).then(function(r){return r.json().catch(function(){return{}}).then(function(j){if(!r.ok)throw new Error(j.error||"Something went wrong. Try again.");return j})})}
 function add(){var bad=[],n=0;$("em").value.toLowerCase().split(/[,;\\s]+/).filter(Boolean).forEach(function(x){if(!RE.test(x))bad.push(x);else if(L.indexOf(x)<0){L.push(x);n++}});if(n)dirty=true;$("em").value=bad.join(", ");draw();return bad}
-$("f1").onsubmit=function(e){e.preventDefault();pin=$("pin").value;$("open").disabled=true;msg("Opening...");call({action:"load"}).then(function(j){$("f1").hidden=true;$("ed").hidden=false;$("ck").hidden=false;fill(j);msg(j.missing.length?"Still missing in Netlify: "+j.missing.join(", ")+".":"",j.missing.length?"e":"")}).catch(function(x){msg(x.message,"e")}).then(function(){$("open").disabled=false})};
+$("f1").onsubmit=function(e){e.preventDefault();pin=$("pin").value;$("open").disabled=true;msg("Opening...");call({action:"load"}).then(function(j){$("f1").hidden=true;$("ed").hidden=false;$("ck").hidden=false;$("vr").textContent="Version "+j.version;fill(j);msg(j.missing.length?"Still missing in Netlify: "+j.missing.join(", ")+".":"",j.missing.length?"e":"")}).catch(function(x){msg(x.message,"e")}).then(function(){$("open").disabled=false})};
 $("f2").onsubmit=function(e){e.preventDefault();var b=add();if(b.length)msg("Not a valid email: "+b.join(", "),"e");else if(dirty)msg("Press Save to keep this change.")};
 $("sv").onclick=function(){var b=add();if(b.length){msg("Not a valid email: "+b.join(", "),"e");return}$("sv").disabled=true;msg("Saving...");call({action:"save",to:L,time:$("tm").value}).then(function(j){dirty=false;fill(j);msg("Saved. The next email goes out "+j.next+(L.length?" to "+L.length+(L.length===1?" person.":" people."):", only to the sender."),"k")}).catch(function(x){msg(x.message,"e")}).then(function(){$("sv").disabled=false})};
 $("ts").onclick=function(){$("ts").disabled=true;msg("Sending the test. This can take up to 30 seconds...");var a=$("tt").value.trim();call({action:"test",testTo:a}).then(function(){msg("Test sent to your own Gmail"+(a?" and "+a:"")+". The team did not receive it.","k")}).catch(function(x){msg(x.message,"e")}).then(function(){$("ts").disabled=false})};
