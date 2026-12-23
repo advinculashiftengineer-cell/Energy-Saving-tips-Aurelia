@@ -1,0 +1,1 @@
+{ "name": "aurelia-energy-tip", "private": true, "type": "module", "dependencies": { "@netlify/blobs": "^10.0.0", "nodemailer": "^7.0.0" } }
