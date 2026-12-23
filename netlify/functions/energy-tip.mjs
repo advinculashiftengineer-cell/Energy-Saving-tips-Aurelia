@@ -117,6 +117,21 @@ function asTracker(j, depth = 0) { // finds the readings list, also when it is a
   if (!Array.isArray(j)) for (const v of Object.values(j).slice(0, 20)) { const t = asTracker(v, depth + 1); if (t) return t; }
   return null;
 }
+// Collects values by month from items saved beside the readings: { "2026-12": ... }, { budgets: {...} }, or one item per month.
+function monthMap(items, blobs, name, field) {
+  const out = {}, isMonth = (k) => /^20\d\d-\d\d$/.test(k);
+  const add = (o) => { for (const [k, v] of Object.entries(o || {})) if (isMonth(k) && v != null) out[k] = v; };
+  items.forEach((j, i) => {
+    const key = blobs[i].key;
+    if (j && typeof j === "object" && !Array.isArray(j)) { add(j[field]); if (j.data && typeof j.data === "object") add(j.data[field]); }
+    if (!name.test(key) || j == null) return;
+    if (Array.isArray(j)) { for (const x of j) if (x && isMonth(x.m) && x.v != null) { if (x.u) (out[x.m] ||= {})[x.u] = +x.v; else out[x.m] = x.v; } return; }
+    const m = /(20\d\d)-?(0[1-9]|1[0-2])/.exec(key);
+    if (typeof j === "object" && Object.keys(j).some(isMonth)) add(j);
+    else if (m) { const mk = m[1] + "-" + m[2], u = /(elec|water|lpg)/.exec(key); if (u) (out[mk] ||= {})[u[1]] = +(j.v ?? j); else out[mk] = j.v ?? j; }
+  });
+  return out;
+}
 const latest = (t) => t.readings.filter((x) => !isMarker(x)).reduce((a, x) => (x.d > a ? x.d : a), "");
 const shape = (v) => (Array.isArray(v) ? `list of ${v.length}` : v && typeof v === "object" ? "{" + Object.keys(v).slice(0, 8).join(", ") + "}" : typeof v);
 // Netlify API helper for a tracker on another site. Errors carry the status and Netlify's own message.
@@ -163,22 +178,26 @@ export async function loadTracker(seen = []) { // "seen" collects store, key and
   const stores = other ? await otherStores(site, token) : (await listStores()).stores;
   let best = null;
   const sources = [], span = (t) => { const d = t.readings.filter((x) => !isMarker(x)).map((x) => x.d).sort(); return d.length ? `${d.length} readings, ${d[0]} to ${d[d.length - 1]}` : "no readings"; };
-  const keep = (t, from) => { if (t && (!best || latest(t) > latest(best) || (latest(t) === latest(best) && t.readings.length > best.readings.length))) best = Object.assign(t, { from }); };
+  const old = (k) => /backup|\bbak\b|archive|\bold\b|snapshot/i.test(k);
+  const keep = (t, from) => { if (t && best && old(from) !== old(best.from)) { if (old(best.from)) best = Object.assign(t, { from }); return; } if (t && (!best || latest(t) > latest(best) || (latest(t) === latest(best) && t.readings.length > best.readings.length))) best = Object.assign(t, { from }); };
   for (const name of stores.filter((x) => x !== "energy-tip").slice(0, 10)) {
     const s = open(name), { blobs } = await s.list(), read = (b) => s.get(b.key, { type: "json" }).catch(() => null);
-    const first = await Promise.all(blobs.slice(0, 15).map(read));
+    const first = await Promise.all(blobs.slice(0, 60).map(read));
     seen.push(`${name}: ${blobs.length} item${blobs.length === 1 ? "" : "s"}` + first.slice(0, 5).map((j, i) => `; ${blobs[i].key} = ${shape(j)}`).join(""));
     const sets = first.map((j) => asTracker(j));
     sets.forEach((t, i) => { if (t) { sources.push(`${name} / ${blobs[i].key}: ${span(t)}`); keep(t, name + " / " + blobs[i].key); } });
-    const monthly = sets.filter((t, i) => t && /(^|\D)20\d\d-?(0[1-9]|1[0-2])(\D|$)/.test(blobs[i].key)); // one item per month: join them
+    // One item per month: join them. Every reading must belong to the month in the item's name, so dated backups are never added up.
+    const monthly = sets.filter((t, i) => { const k = t && /(?:^|\D)(20\d\d)-?(0[1-9]|1[0-2])(?!\d|-\d)/.exec(blobs[i].key); return k && t.readings.every((x) => isMarker(x) || x.d.startsWith(k[1] + "-" + k[2])); });
     if (monthly.length > 1) keep({ readings: monthly.flatMap((t) => t.readings), budgets: Object.assign({}, ...monthly.map((t) => t.budgets)), occupancy: Object.assign({}, ...monthly.map((t) => t.occupancy)) }, name + " (monthly items)");
     if (first.some(row)) { // each reading saved as its own item
       const all = [...first];
-      for (let i = 15; i < Math.min(blobs.length, 3000); i += 50) all.push(...(await Promise.all(blobs.slice(i, i + 50).map(read))));
+      for (let i = 60; i < Math.min(blobs.length, 3000); i += 50) all.push(...(await Promise.all(blobs.slice(i, i + 50).map(read))));
       const pick = (w) => { const o = {}; all.forEach((j, i) => { const k = blobs[i].key; if (new RegExp("(^|/)" + w + "$").test(k)) Object.assign(o, j); }); return o; };
       keep({ readings: all.map((j, i) => (row(j) ? { id: blobs[i].key.split("/").pop(), ...row(j) } : null)).filter(Boolean), budgets: pick("budgets"), occupancy: pick("occupancy") }, name + " (separate items)");
-    } else if (best?.from.startsWith(name + " / ") && !Object.keys(best.budgets).length) { // budgets saved beside the readings
-      first.forEach((j, i) => { if (/budget/i.test(blobs[i].key) && j && typeof j === "object") best.budgets = j.budgets || j; if (/occupan/i.test(blobs[i].key) && j && typeof j === "object") best.occupancy = j.occupancy || j; });
+    }
+    if (best?.from.startsWith(name + " / ") || best?.from.startsWith(name + " (")) { // budgets and occupancy saved beside the readings
+      best.budgets = { ...monthMap(first, blobs, /budget/i, "budgets"), ...best.budgets };
+      best.occupancy = { ...monthMap(first, blobs, /occupan/i, "occupancy"), ...best.occupancy };
     }
   }
   if (!best) throw new Error(!other && !stores.filter((x) => x !== "energy-tip").length ? "This site is separate from the Utility Tracker, so it needs TRACKER_SITE_ID and TRACKER_TOKEN in Netlify." : other && !stores.length ? `The site "${site.name}" has no saved data in Netlify Blobs. If that is not the tracker, correct TRACKER_SITE_ID. If it is, its readings are stored somewhere else.` : "Storage was found, but no readings were recognized in it.");
@@ -194,7 +213,7 @@ export async function checkTracker() {
       const mine = real.filter((x) => x.u === u && x.d.startsWith(mm)), d = [...new Set(mine.map((x) => +x.d.slice(8)))].sort((a, b) => a - b), out = [];
       for (const k of d) { const g = out[out.length - 1]; if (g && g[1] === k - 1) g[1] = k; else out.push([k, k]); }
       return `${name}: ` + (d.length ? `${mine.length} ${mine.length === 1 ? "entry" : "entries"}, day ${out.map(([a, b]) => (a === b ? a : a + "-" + b)).join(", ")}` : "none");
-    }).join("\n")).join("\n\n");
+    }).join("\n") + (Object.keys(t.budgets[mm] || {}).length ? "\nBudget: set" : "\nBudget: not found")).join("\n\n");
     return { ok: true, text: `Connected. ${real.length} readings found, the newest dated ${shortDay(last)}.\n\n${list}` + (t.sources?.length > 1 ? "\n\nRead from " + t.from + ". All data found:\n" + t.sources.slice(0, 8).join("\n") : "") };
   }
   catch (e) { return { ok: false, text: String(e.message).slice(0, 300), seen: seen.slice(0, 10).map((x) => x.slice(0, 400)) }; }
